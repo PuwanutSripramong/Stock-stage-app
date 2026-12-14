@@ -60,6 +60,18 @@ def analyze(df, bench, flat_pct):
     return df
 
 
+def streak(stages):
+    """คืน (จำนวนสัปดาห์ติดต่อกันใน Stage ปัจจุบัน, Stage ก่อนหน้า)"""
+    values = stages.tolist()
+    weeks = 0
+    for v in reversed(values):
+        if v != values[-1]:
+            break
+        weeks += 1
+    prev = values[-weeks - 1] if 0 < weeks < len(values) else None
+    return weeks, prev
+
+
 st.set_page_config(page_title="Stock Stage", layout="wide")
 st.title("วิเคราะห์ Stage หุ้น")
 
@@ -89,9 +101,16 @@ for t in tickers:
         continue
     results[t] = df
     last = df.iloc[-1]
+    weeks, prev = streak(df["Stage"])
+    known = last["Stage"] in STAGES
+    changed = ""
+    if known and prev in STAGES and weeks <= 2:  # เปลี่ยนภายใน 2 สัปดาห์ล่าสุด
+        changed = f"ใหม่! จาก Stage {int(prev)}"
     rows.append({
         "หุ้น": t,
         "Stage": STAGES.get(last["Stage"], "ไม่ชัด"),
+        "สัปดาห์": weeks if known else None,
+        "เพิ่งเปลี่ยน": changed,
         "ราคา": round(last["Close"], 2),
         "ห่างจาก MA30 (%)": round((last["Close"] / last["MA30"] - 1) * 100, 1),
         "Volume (เท่า)": round(last["VolRatio"], 2),
