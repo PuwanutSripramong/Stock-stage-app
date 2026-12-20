@@ -3,6 +3,8 @@
 ติดตั้ง: pip install streamlit yfinance plotly pandas
 รัน:    streamlit run stage_app.py
 """
+import re
+
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -72,10 +74,64 @@ def streak(stages):
     return weeks, prev
 
 
+SKIP_HEADERS = {"TICKER", "SYMBOL", "STOCK", "หุ้น", "ชื่อหุ้น", "รายชื่อหุ้น"}
+TICKER_RE = re.compile(r"^[A-Z0-9][A-Z0-9.\-^=]{0,14}$")
+
+
+def sheet_csv_url(url):
+    """แปลงลิงก์ Google Sheets ให้เป็นลิงก์ดาวน์โหลด CSV"""
+    url = url.strip()
+    if "output=csv" in url or "format=csv" in url:
+        return url
+    m = re.search(r"/spreadsheets/d/([\w-]+)", url)
+    if not m:
+        return None
+    gid = re.search(r"gid=(\d+)", url)
+    return f"https://docs.google.com/spreadsheets/d/{m.group(1)}/export?format=csv&gid={gid.group(1) if gid else 0}"
+
+
+def tickers_from_sheet(url):
+    """อ่านชื่อหุ้นจากคอลัมน์ A ของชีต (แถวหัวตารางจะถูกข้ามให้)"""
+    csv_url = sheet_csv_url(url)
+    if not csv_url:
+        raise ValueError("ลิงก์ไม่ใช่ Google Sheets")
+    df = pd.read_csv(csv_url, header=None, dtype=str, on_bad_lines="skip")
+    values = [str(v).strip().upper() for v in df.iloc[:, 0].dropna()]
+    tickers = [v for v in values if v not in SKIP_HEADERS and TICKER_RE.match(v)]
+    tickers = list(dict.fromkeys(tickers))
+    if not tickers:
+        raise ValueError("ไม่พบชื่อหุ้น ตรวจว่าแชร์ชีตเป็น 'ทุกคนที่มีลิงก์ ดูได้' และใส่ชื่อหุ้นในคอลัมน์ A")
+    return tickers
+
+
 st.set_page_config(page_title="Stock Stage", layout="wide")
 st.title("วิเคราะห์ Stage หุ้น")
 
-text = st.text_input("ชื่อหุ้น (คั่นด้วย , / หุ้นไทยเติม .BK)", "MSFT, GOOGL")
+try:
+    default_url = st.secrets.get("SHEET_URL", "")
+except Exception:
+    default_url = ""
+
+if "tickers_text" not in st.session_state:
+    st.session_state.tickers_text = "MSFT, GOOGL"
+    if default_url:  # เปิดแอปครั้งแรกแล้วโหลดจากชีตให้เลย
+        try:
+            st.session_state.tickers_text = ", ".join(tickers_from_sheet(default_url))
+        except Exception:
+            pass
+
+with st.expander("ดึงรายชื่อหุ้นจาก Google Sheets"):
+    sheet_url = st.text_input("ลิงก์ชีต", value=default_url, key="sheet_url")
+    st.caption("ใส่ชื่อหุ้นในคอลัมน์ A และตั้งการแชร์เป็น 'ทุกคนที่มีลิงก์ ดูได้'")
+    if st.button("โหลดรายชื่อจากชีต"):
+        try:
+            loaded = tickers_from_sheet(sheet_url)
+            st.session_state.tickers_text = ", ".join(loaded)
+            st.success(f"โหลดแล้ว {len(loaded)} ตัว")
+        except Exception as e:
+            st.error(f"โหลดไม่ได้: {e}")
+
+text = st.text_input("ชื่อหุ้น (คั่นด้วย , / หุ้นไทยเติม .BK)", key="tickers_text")
 bench_name = st.text_input("ดัชนีอ้างอิง (หุ้นไทยใช้ ^SET.BK)", "SPY")
 flat_pct = st.slider("เกณฑ์ว่าเส้น MA แบน (±% ใน 4 สัปดาห์)", 0.2, 3.0, 1.0, 0.1)
 
