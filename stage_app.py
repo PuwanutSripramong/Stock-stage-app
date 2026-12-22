@@ -3,7 +3,9 @@
 ติดตั้ง: pip install streamlit yfinance plotly pandas
 รัน:    streamlit run stage_app.py
 """
+import io
 import re
+import urllib.request
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -104,8 +106,177 @@ def tickers_from_sheet(url):
     return tickers
 
 
+# ---- สแกนตลาด (เริ่ม) ----
+MODE_ONE = "วิเคราะห์รายตัว"
+MODE_SCAN = "สแกนหา Stage 2 ใหม่"
+SP500_CSV = "https://raw.githubusercontent.com/datasets/s-and-p-500-companies/main/data/constituents.csv"
+WIKI = "https://en.wikipedia.org/wiki/List_of_S%26P_{}_companies"
+UNIVERSES = ["S&P 500", "S&P 400 (กลาง)", "S&P 600 (เล็ก)"]
+WIKI_PAGE = {"S&P 500": "500", "S&P 400 (กลาง)": "400", "S&P 600 (เล็ก)": "600"}
+MAX_WEEKS = 4  # เก็บผลที่เพิ่งเข้า Stage 2 ภายใน 4 สัปดาห์ แล้วค่อยกรองตามที่เลือก
+
+
+def clean_symbols(values):
+    out = []
+    for v in values:
+        v = str(v).strip().upper().replace(".", "-")  # Yahoo ใช้ BRK-B ไม่ใช่ BRK.B
+        if TICKER_RE.match(v):
+            out.append(v)
+    return list(dict.fromkeys(out))
+
+
+def wiki_symbols(page):
+    req = urllib.request.Request(
+        WIKI.format(page), headers={"User-Agent": "Mozilla/5.0"}
+    )
+    html = urllib.request.urlopen(req, timeout=30).read().decode("utf-8")
+    for table in pd.read_html(io.StringIO(html)):
+        for col in ("Symbol", "Ticker symbol", "Ticker"):
+            if col in table.columns:
+                return clean_symbols(table[col])
+    raise ValueError("ไม่พบตารางรายชื่อหุ้น")
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def index_symbols(name):
+    if name == "S&P 500":
+        try:
+            return clean_symbols(pd.read_csv(SP500_CSV)["Symbol"])
+        except Exception:
+            pass
+    return wiki_symbols(WIKI_PAGE[name])
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def weekly_batch(tickers):
+    """โหลดราคารายสัปดาห์หลายตัวพร้อมกัน คืน {หุ้น: DataFrame[Close, Volume]}"""
+    raw = yf.download(list(tickers), period="5y", interval="1wk", auto_adjust=True,
+                      group_by="ticker", threads=True, progress=False)
+    out = {}
+    if raw is None or raw.empty:
+        return out
+    for t in tickers:
+        try:
+            df = raw[t] if isinstance(raw.columns, pd.MultiIndex) else raw
+            df = df[["Close", "Volume"]].dropna(subset=["Close"])
+        except Exception:
+            continue
+        df.index = pd.to_datetime(df.index)
+        if df.index.tz is not None:
+            df.index = df.index.tz_localize(None)
+        df.index = df.index.normalize()
+        df = df[df.index + pd.Timedelta(days=5) <= pd.Timestamp.now()]  # ตัดสัปดาห์ที่ยังไม่จบ
+        if len(df) >= 35:
+            out[t] = df
+    return out
+
+
+def stages_from_close(close, flat_pct):
+    ma = close.rolling(30).mean()
+    slope = ma.pct_change(4, fill_method=None) * 100
+    out, trend = [], None
+    for c, m, s in zip(close, ma, slope):
+        if pd.isna(s):
+            out.append(None)
+            continue
+        if s > flat_pct:
+            trend = "up"
+        elif s < -flat_pct:
+            trend = "down"
+        if s > flat_pct and c > m:
+            out.append(2)
+        elif s < -flat_pct and c < m:
+            out.append(4)
+        else:
+            out.append({"up": 3, "down": 1}.get(trend))
+    return pd.Series(out, index=close.index), ma
+
+
+def scan_market(tickers, bench, flat_pct, progress=None):
+    rows, missing = [], 0
+    chunks = [tickers[i:i + 100] for i in range(0, len(tickers), 100)]
+    for n, chunk in enumerate(chunks, 1):
+        data = weekly_batch(tuple(chunk))
+        missing += len(chunk) - len(data)
+        for t, df in data.items():
+            stages, ma = stages_from_close(df["Close"], flat_pct)
+            weeks, prev = streak(stages)
+            if stages.iloc[-1] != 2 or weeks > MAX_WEEKS or prev not in STAGES:
+                continue
+            avg_vol = df["Volume"].iloc[-11:-1].mean()
+            ratio = df["Close"] / bench["Close"].reindex(df.index, method="ffill")
+            rs = (ratio / ratio.rolling(52).mean() - 1).iloc[-1] * 100
+            rows.append({
+                "หุ้น": t,
+                "สัปดาห์": weeks,
+                "มาจาก Stage": int(prev),
+                "ราคา": round(float(df["Close"].iloc[-1]), 2),
+                "ห่างจาก MA30 (%)": round(float((df["Close"].iloc[-1] / ma.iloc[-1] - 1) * 100), 1),
+                "Volume (เท่า)": round(float(df["Volume"].iloc[-1] / avg_vol), 2) if avg_vol else None,
+                "RS": None if pd.isna(rs) else round(float(rs), 1),
+            })
+        if progress:
+            progress(n / len(chunks))
+    return rows, missing
+
+
+def send_to_analyze(names):
+    st.session_state.tickers_text = ", ".join(names)
+    st.session_state.mode = MODE_ONE
+
+
+def scan_page():
+    st.subheader("สแกนหาหุ้นที่เพิ่งเข้า Stage 2")
+    picked = st.multiselect("ตลาดที่สแกน", UNIVERSES, default=["S&P 500"])
+    weeks_back = st.slider("เพิ่งเข้าภายในกี่สัปดาห์ล่าสุด (1 = สัปดาห์แรก)", 1, MAX_WEEKS, 1)
+    flat = st.slider("เกณฑ์ว่าเส้น MA แบน (±% ใน 4 สัปดาห์)", 0.2, 3.0, 1.0, 0.1, key="flat_pct")
+    mine = st.checkbox("รวมรายชื่อของฉัน (จากช่องชื่อหุ้น/ชีต) เผื่อหุ้นนอกดัชนี")
+    only_rs = st.checkbox("เฉพาะ RS มากกว่า 0 (แข็งกว่าดัชนี)")
+
+    if st.button("เริ่มสแกน", type="primary"):
+        tickers = []
+        try:
+            for name in picked:
+                tickers += index_symbols(name)
+        except Exception as e:
+            st.error(f"โหลดรายชื่อหุ้นในดัชนีไม่ได้: {e}")
+            return
+        if mine:
+            tickers += [t.strip().upper() for t in st.session_state.get("tickers_text", "").split(",") if t.strip()]
+        tickers = list(dict.fromkeys(tickers))
+        if not tickers:
+            st.warning("ยังไม่ได้เลือกตลาดหรือรายชื่อหุ้น")
+            return
+        bench = load("SPY")
+        if bench.empty:
+            st.error("โหลดดัชนีอ้างอิง (SPY) ไม่ได้")
+            return
+        bar = st.progress(0, text=f"กำลังสแกน {len(tickers)} ตัว (ครั้งแรกอาจนาน 1-3 นาที)")
+        rows, missing = scan_market(tickers, bench, flat, lambda x: bar.progress(x, text="กำลังสแกน..."))
+        bar.empty()
+        st.session_state.scan_result = {"rows": rows, "total": len(tickers), "missing": missing}
+
+    res = st.session_state.get("scan_result")
+    if not res:
+        return
+    rows = [r for r in res["rows"] if r["สัปดาห์"] <= weeks_back]
+    if only_rs:
+        rows = [r for r in rows if r["RS"] is not None and r["RS"] > 0]
+    st.caption(f"สแกน {res['total']} ตัว โหลดข้อมูลไม่ได้/ข้อมูลน้อย {res['missing']} ตัว")
+    if not rows:
+        st.info("ไม่พบหุ้นที่เข้าเงื่อนไขในช่วงนี้")
+        return
+    df = pd.DataFrame(rows).sort_values("Volume (เท่า)", ascending=False, na_position="last")
+    st.success(f"พบ {len(df)} ตัว (เรียงตาม Volume สูงสุดก่อน)")
+    st.dataframe(df, hide_index=True, width="stretch")
+    st.button("ส่ง 20 ตัวแรกไปดูกราฟ/วิเคราะห์รายตัว", on_click=send_to_analyze,
+              args=(df["หุ้น"].head(20).tolist(),))
+# ---- สแกนตลาด (จบ) ----
+
+
 st.set_page_config(page_title="Stock Stage", layout="wide")
 st.title("วิเคราะห์ Stage หุ้น")
+mode = st.radio("โหมด", [MODE_ONE, MODE_SCAN], horizontal=True, key="mode")
 
 try:
     default_url = st.secrets.get("SHEET_URL", "")
@@ -131,9 +302,13 @@ with st.expander("ดึงรายชื่อหุ้นจาก Google She
         except Exception as e:
             st.error(f"โหลดไม่ได้: {e}")
 
+if mode == MODE_SCAN:
+    scan_page()
+    st.stop()
+
 text = st.text_input("ชื่อหุ้น (คั่นด้วย , / หุ้นไทยเติม .BK)", key="tickers_text")
 bench_name = st.text_input("ดัชนีอ้างอิง (หุ้นไทยใช้ ^SET.BK)", "SPY")
-flat_pct = st.slider("เกณฑ์ว่าเส้น MA แบน (±% ใน 4 สัปดาห์)", 0.2, 3.0, 1.0, 0.1)
+flat_pct = st.slider("เกณฑ์ว่าเส้น MA แบน (±% ใน 4 สัปดาห์)", 0.2, 3.0, 1.0, 0.1, key="flat_pct")
 
 tickers = list(dict.fromkeys(t.strip().upper() for t in text.split(",") if t.strip()))
 if not tickers:
