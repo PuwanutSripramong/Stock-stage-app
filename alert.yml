@@ -1,0 +1,21 @@
+name: stage-alert
+on:
+  schedule:
+    - cron: "0 1 * * 6"   # เสาร์ 08:00 น. เวลาไทย
+  workflow_dispatch:
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install yfinance pandas lxml
+      - run: python notify.py
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SHEET_URL: ${{ secrets.SHEET_URL }}
+          UNIVERSE: "500"   # เพิ่มได้ เช่น "500,400,600" ; เว้นว่างถ้าจะเช็กแค่รายชื่อของคุณ
