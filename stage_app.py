@@ -274,9 +274,148 @@ def scan_page():
 # ---- สแกนตลาด (จบ) ----
 
 
+# ---- ทดสอบย้อนหลัง (เริ่ม) ----
+MODE_BT = "ทดสอบย้อนหลัง"
+HORIZONS = (1, 2, 4, 8)
+
+
+def backtest_events(tickers, bench, flat_pct, progress=None):
+    """หาทุกครั้งที่หุ้นเพิ่งเข้า Stage 2 แล้ววัดผลตอบแทน 1/2/4/8 สัปดาห์ถัดไป"""
+    events = []
+    bclose = bench["Close"]
+    chunks = [tickers[i:i + 100] for i in range(0, len(tickers), 100)]
+    for n, chunk in enumerate(chunks, 1):
+        data = weekly_batch(tuple(chunk))
+        for t, df in data.items():
+            close = df["Close"]
+            stages, _ = stages_from_close(close, flat_pct)
+            volr = df["Volume"] / df["Volume"].shift(1).rolling(10).mean()
+            bc = bclose.reindex(close.index, method="ffill")
+            sv = stages.tolist()
+            size = len(sv)
+            for i in range(1, size):
+                if sv[i] != 2 or sv[i - 1] not in (1, 3, 4):
+                    continue
+                ev = {
+                    "หุ้น": t,
+                    "วันที่": close.index[i],
+                    "prev": int(sv[i - 1]),
+                    "vol": None if pd.isna(volr.iloc[i]) else float(volr.iloc[i]),
+                }
+                for h in HORIZONS:
+                    if i + h < size:
+                        r = close.iloc[i + h] / close.iloc[i] - 1
+                        b = bc.iloc[i + h] / bc.iloc[i] - 1
+                        ev[f"r{h}"] = float(r) * 100
+                        ev[f"x{h}"] = float(r - b) * 100 if pd.notna(b) else None
+                events.append(ev)
+        if progress:
+            progress(n / len(chunks))
+    return pd.DataFrame(events)
+
+
+def filter_events(ev, h, min_vol):
+    rc = f"r{h}"
+    if ev is None or ev.empty or rc not in ev.columns:
+        return pd.DataFrame()
+    d = ev.dropna(subset=[rc])
+    if min_vol > 0:
+        d = d[d["vol"].fillna(0) >= min_vol]
+    return d
+
+
+def summarize_events(ev, h, min_vol):
+    d = filter_events(ev, h, min_vol)
+    if d.empty:
+        return pd.DataFrame()
+    rc, xc = f"r{h}", f"x{h}"
+    groups = [("Stage 1 → 2", d[d["prev"] == 1]), ("Stage 3 → 2", d[d["prev"] == 3]),
+              ("Stage 4 → 2", d[d["prev"] == 4]), ("ทั้งหมด", d)]
+    rows = []
+    for label, sub in groups:
+        if sub.empty:
+            continue
+        rows.append({
+            "กลุ่ม": label,
+            "จำนวนครั้ง": len(sub),
+            "ชนะ (%)": round(float((sub[rc] > 0).mean() * 100), 1),
+            "เฉลี่ย (%)": round(float(sub[rc].mean()), 2),
+            "มัธยฐาน (%)": round(float(sub[rc].median()), 2),
+            "เทียบ SPY (%)": round(float(sub[xc].mean()), 2),
+        })
+    return pd.DataFrame(rows)
+
+
+def yearly_table(ev, h, min_vol):
+    d = filter_events(ev, h, min_vol)
+    if d.empty:
+        return pd.DataFrame()
+    rc = f"r{h}"
+    d = d.assign(ปี=pd.to_datetime(d["วันที่"]).dt.year)
+    rows = []
+    for year, g in d.groupby("ปี"):
+        row = {"ปี": int(year)}
+        for p, name in ((1, "1 → 2"), (3, "3 → 2")):
+            s = g[g["prev"] == p][rc]
+            row[name] = f"{s.mean():+.1f}% ({len(s)})" if len(s) else "-"
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def backtest_page():
+    st.subheader("ทดสอบย้อนหลัง: Stage 1→2 เทียบ Stage 3→2")
+    picked = st.multiselect("ตลาดที่ทดสอบ", UNIVERSES, default=["S&P 500"], key="bt_universe")
+    flat = st.slider("เกณฑ์ว่าเส้น MA แบน (±% ใน 4 สัปดาห์)", 0.2, 3.0, 1.0, 0.1, key="flat_pct")
+
+    if st.button("เริ่มทดสอบ", type="primary"):
+        tickers = []
+        try:
+            for name in picked:
+                tickers += index_symbols(name)
+        except Exception as e:
+            st.error(f"โหลดรายชื่อหุ้นในดัชนีไม่ได้: {e}")
+            return
+        tickers = list(dict.fromkeys(tickers))
+        if not tickers:
+            st.warning("ยังไม่ได้เลือกตลาด")
+            return
+        bench = load("SPY")
+        if bench.empty:
+            st.error("โหลดดัชนีอ้างอิง (SPY) ไม่ได้")
+            return
+        bar = st.progress(0, text=f"กำลังทดสอบ {len(tickers)} ตัว (ครั้งแรกอาจนาน 1-3 นาที)")
+        ev = backtest_events(tickers, bench, flat, lambda x: bar.progress(x, text="กำลังทดสอบ..."))
+        bar.empty()
+        st.session_state.bt_result = {"events": ev, "total": len(tickers)}
+
+    res = st.session_state.get("bt_result")
+    if not res:
+        st.caption("ข้อมูลย้อนหลังราว 4 ปี นับจากเมื่อมีข้อมูลพอคำนวณเส้น MA30")
+        return
+    h = st.selectbox("ถือกี่สัปดาห์หลังสัญญาณ", HORIZONS, index=2, format_func=lambda x: f"{x} สัปดาห์")
+    min_vol = st.slider("Volume ขั้นต่ำในสัปดาห์สัญญาณ (เท่าของค่าเฉลี่ย 10 สัปดาห์)", 0.0, 3.0, 0.0, 0.1)
+
+    summary = summarize_events(res["events"], h, min_vol)
+    if summary.empty:
+        st.info("ไม่พบสัญญาณที่เข้าเงื่อนไข")
+        return
+    st.dataframe(summary, hide_index=True, width="stretch")
+    st.caption("ชนะ = สัดส่วนที่ผลตอบแทนเป็นบวก / เทียบ SPY = ผลตอบแทนที่เกิน SPY ในช่วงเดียวกัน")
+    st.markdown("**แยกตามปีของสัญญาณ** (ผลตอบแทนเฉลี่ย และจำนวนครั้งในวงเล็บ)")
+    st.dataframe(yearly_table(res["events"], h, min_vol), hide_index=True, width="stretch")
+
+    d = filter_events(res["events"], h, min_vol)
+    top = int(pd.to_datetime(d["วันที่"]).value_counts().iloc[0])
+    st.caption(f"ข้อควรระวัง: ใช้รายชื่อหุ้นในดัชนีปัจจุบัน (ละเลยหุ้นที่หลุดดัชนีไปแล้ว ทำให้ผลดูดีเกินจริง) "
+               f"เข้าที่ราคาปิดสัปดาห์สัญญาณ ซึ่งในความจริงเข้าได้หลังจากนั้น ไม่รวมค่าธรรมเนียม "
+               f"และสัญญาณกระจุกตัวพร้อมกัน (สัปดาห์ที่มากสุดมี {top} ตัว หรือ {top / len(d) * 100:.0f}% ของทั้งหมด) "
+               f"จึงไม่เป็นอิสระต่อกัน ผลในอดีตไม่รับประกันอนาคต")
+# ---- ทดสอบย้อนหลัง (จบ) ----
+
+
 st.set_page_config(page_title="Stock Stage", layout="wide")
 st.title("วิเคราะห์ Stage หุ้น")
-mode = st.radio("โหมด", [MODE_ONE, MODE_SCAN], horizontal=True, key="mode")
+mode = st.radio("โหมด", [MODE_ONE, MODE_SCAN, MODE_BT], horizontal=True, key="mode")
 
 try:
     default_url = st.secrets.get("SHEET_URL", "")
@@ -304,6 +443,10 @@ with st.expander("ดึงรายชื่อหุ้นจาก Google She
 
 if mode == MODE_SCAN:
     scan_page()
+    st.stop()
+
+if mode == MODE_BT:
+    backtest_page()
     st.stop()
 
 text = st.text_input("ชื่อหุ้น (คั่นด้วย , / หุ้นไทยเติม .BK)", key="tickers_text")
